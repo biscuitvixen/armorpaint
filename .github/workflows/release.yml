@@ -6,14 +6,14 @@ name: Build & Release (Windows / Linux / macOS)
 # git tag since 23.09 (Sept 2023) while `main` keeps moving, so this fork
 # exists to provide free, up-to-date community builds.
 #
-# A daily `check` job compares upstream HEAD against the SHA embedded in the
-# latest release tag (armorpaint-<date>-<sha>). Upstream commits most days,
-# so a new release is built only once the last one is about a week old;
-# between those, the daily run only rebuilds the latest release from its own
-# commit when it is missing a platform's asset, which covers a matrix leg
-# that never got a runner. `workflow_dispatch` bypasses
-# the check and always builds. After each release the oldest are pruned so
-# only the newest KEEP_RELEASES remain.
+# Runs only when started by hand, from the Actions tab or with
+# `gh workflow run release.yml`. The `check` job resolves upstream HEAD
+# and names the release armorpaint-<date>-<sha>; every build leg then
+# builds that commit. A leg that fails or never gets a runner (hosted
+# macOS arm64 runners are scarce) is filled with "Re-run failed jobs":
+# a re-run keeps the original `check` outputs, so it builds the same
+# commit and adds the missing asset to the same release. After each
+# release the oldest are pruned so only the newest KEEP_RELEASES remain.
 #
 # This fork is a stock mirror, so each build fetches the upstream commit the
 # check job chose and builds it, independent of how far behind this fork's
@@ -21,15 +21,6 @@ name: Build & Release (Windows / Linux / macOS)
 # build tool and all dependencies are vendored in the repo.
 
 on:
-  schedule:
-    # Daily 06:17 UTC. Schedules on the hour are delayed most under load,
-    # and hosted macOS arm64 runners are scarcest during US working hours,
-    # where a job left queued for 15 minutes is cancelled unacquired; an
-    # odd minute early in the UK morning avoids both. The `check` job makes
-    # no-change runs cost seconds, so polling daily is cheap. NOTE: GitHub
-    # only runs `schedule` from the repo's DEFAULT branch, so this branch
-    # must be set as the fork's default.
-    - cron: "17 6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -37,91 +28,41 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: true
+  # A second start waits rather than cancelling a release mid-build.
+  cancel-in-progress: false
 
 env:
   UPSTREAM_URL: https://github.com/armory3d/armorpaint.git
   UPSTREAM_BRANCH: main
-  # 6.5 days: a week less slack for scheduled runs starting late, so a
-  # release published a few hours after its cron does not slip a day.
-  RELEASE_GAP_HOURS: 156
-  # Roughly ten weeks of weekly builds.
+  # The newest ten releases; older ones are deleted with their tags.
   KEEP_RELEASES: 10
 
 jobs:
   check:
     runs-on: ubuntu-latest
     outputs:
-      build: ${{ steps.gate.outputs.build }}
-      sha: ${{ steps.gate.outputs.sha }}
-      full_sha: ${{ steps.gate.outputs.full_sha }}
-      tag: ${{ steps.gate.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      full_sha: ${{ steps.resolve.outputs.full_sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
     steps:
-      - name: 🕵️ Compare upstream HEAD with last release
-        id: gate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          # Must match the `asset` names in the build matrix.
-          EXPECTED_ASSETS: '["ArmorPaint-linux-x64.tar.gz", "ArmorPaint-windows-x64.zip", "ArmorPaint-macos-arm64.zip"]'
+      - name: 🕵️ Resolve upstream HEAD
+        id: resolve
         run: |
           set -euo pipefail
 
           FULL_SHA=$(git ls-remote "$UPSTREAM_URL" "refs/heads/$UPSTREAM_BRANCH" | cut -f1)
+          if [ -z "$FULL_SHA" ]; then echo "::error::$UPSTREAM_BRANCH not found upstream"; exit 1; fi
           SHA="${FULL_SHA:0:7}"
 
-          # Latest release tag looks like armorpaint-<date>-<sha>; the suffix
-          # is the upstream SHA that release was built from. No release yet
-          # reads as an empty object, so every asset counts as missing.
-          LAST=$(gh release view --json tagName,assets,publishedAt 2>/dev/null || echo '{}')
-          LAST_TAG=$(jq -r '.tagName // ""' <<< "$LAST")
-          LAST_SHA="${LAST_TAG##*-}"
-
-          # Expected assets absent from that release, space-separated.
-          MISSING=$(jq -r --argjson want "$EXPECTED_ASSETS" \
-            '$want - [.assets[]?.name] | join(" ")' <<< "$LAST")
-
-          # Hours since that release was published; no release reads as the
-          # epoch, which is always old enough.
-          PUBLISHED=$(jq -r '.publishedAt // "@0"' <<< "$LAST")
-          AGE_HOURS=$(( ($(date -u +%s) - $(date -u -d "$PUBLISHED" +%s)) / 3600 ))
-
           # The commit and tag are fixed here, not in the build or release
-          # jobs, so every leg builds the same commit and the release names
-          # it. A gap-fill rebuilds the latest release's own commit under its
-          # existing tag, adding the missing assets to that release.
-          TAG="armorpaint-$(date -u +%Y%m%d)-$SHA"
-
-          # A due weekly release comes before a gap-fill, since it replaces
-          # the incomplete release as the latest.
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "🔧 Manual run - building regardless of upstream state."
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          elif [ "$SHA" = "$LAST_SHA" ] && [ -z "$MISSING" ]; then
-            echo "✅ Upstream $UPSTREAM_BRANCH still at $SHA (last release: ${LAST_TAG:-none}). Nothing to build."
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          elif [ "$SHA" != "$LAST_SHA" ] && [ "$AGE_HOURS" -ge "$RELEASE_GAP_HOURS" ]; then
-            echo "🆕 Upstream moved: ${LAST_SHA:-none} -> $SHA. Building."
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          elif [ -n "$MISSING" ] && [ -n "$LAST_TAG" ]; then
-            # The tag holds only a short SHA; the commits API expands it.
-            UPSTREAM_REPO="${UPSTREAM_URL#https://github.com/}"
-            FULL_SHA=$(gh api "repos/${UPSTREAM_REPO%.git}/commits/$LAST_SHA" -q .sha)
-            SHA="$LAST_SHA"
-            TAG="$LAST_TAG"
-            echo "🧩 $LAST_TAG is missing: $MISSING. Rebuilding $SHA into it."
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "⏳ Upstream moved: $LAST_SHA -> $SHA, but $LAST_TAG is only ${AGE_HOURS}h old (gap: ${RELEASE_GAP_HOURS}h). Waiting."
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          fi
+          # jobs, so every leg builds the same commit and the release names it.
+          echo "🆕 Building upstream $UPSTREAM_BRANCH at $SHA."
           echo "full_sha=$FULL_SHA" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "tag=armorpaint-$(date -u +%Y%m%d)-$SHA" >> "$GITHUB_OUTPUT"
 
   build:
     needs: check
-    if: needs.check.outputs.build == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -198,9 +139,8 @@ jobs:
 
   release:
     needs: [check, build]
-    # Publish even if some matrix legs failed (fail-fast is off), but not when
-    # the check job decided there was nothing new to build.
-    if: ${{ !cancelled() && needs.check.outputs.build == 'true' }}
+    # Publish even if some matrix legs failed (fail-fast is off).
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: ⬇️ Collect all build artifacts
